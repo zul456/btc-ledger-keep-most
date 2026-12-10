@@ -9,16 +9,20 @@
 // stdout, in lockstep. Prices are pBTC integer strings; only ratios matter
 // here, so closes are kept as floats (BTC per unit).
 
-const STEP_MS = 900_000;
+const STEP_MS = 900_000; // one 15-minute candle
 const HORIZONS = [6, 18, 54]; // 1.5h, 4.5h, 13.5h of 15-minute candles
-const WEIGHTS = [0.4, 0.3, 0.3];
+const WEIGHTS = [0.4, 0.3, 0.3]; // horizon weights, shortest first
 const ENTRY_THR = 0.006; // weighted log-return per sqrt(step)
-const COLLAPSE_THR = -0.006;
-const STOP = 0.03;
-const TRAIL = 0.035;
+const COLLAPSE_THR = -0.006; // momentum-collapse exit threshold
+const STOP = 0.03; // hard stop below the entry open
+const TRAIL = 0.035; // trailing stop below the peak close
 const BREAKOUT_N = 48; // close must top the previous 48 closes (12h)
 const COOLDOWN = 12; // steps after an exit before re-entry (unless very strong)
-const REENTRY_MULT = 1.5;
+const REENTRY_MULT = 1.5; // score multiple that overrides the cooldown
+const MIN_HOLD_STEPS = 8; // collapse exit only after this many held steps
+const FALLBACK_STEP = 275; // late-window eligibility trade after this step
+const FALLBACK_PCT = 20; // size of that eligibility trade, in percent
+const BLOCKED_SCORE = -1e9; // sentinel: gate failed, never the strongest
 const ASSETS = ['ETH', 'SOL', 'RAY'];
 
 const closes = new Map<string, number[]>();
@@ -41,7 +45,10 @@ function baseScore(asset: string): number | null {
   let s = 0;
   for (let k = 0; k < HORIZONS.length; k++) {
     const hz = HORIZONS[k];
-    s += WEIGHTS[k] * Math.log(h[h.length - 1] / h[h.length - 1 - hz]) / Math.sqrt(hz);
+    const now = h[h.length - 1];
+    const then = h[h.length - 1 - hz];
+    if (!(now > 0) || !(then > 0)) return null; // never log a bad close
+    s += WEIGHTS[k] * Math.log(now / then) / Math.sqrt(hz);
   }
   return s;
 }
@@ -57,7 +64,7 @@ function entryScore(asset: string): number | null {
   if (h.length > BREAKOUT_N) {
     let mx = -Infinity;
     for (let j = h.length - BREAKOUT_N - 1; j < h.length - 1; j++) mx = Math.max(mx, h[j]);
-    if (h[h.length - 1] < mx) return -1e9;
+    if (h[h.length - 1] < mx) return BLOCKED_SCORE;
   }
   const others: number[] = [];
   for (const x of ASSETS) {
@@ -70,7 +77,7 @@ function entryScore(asset: string): number | null {
     const mid = all.length % 2 === 1
       ? all[(all.length - 1) / 2]
       : (all[all.length / 2 - 1] + all[all.length / 2]) / 2;
-    if (mid <= 0) return -1e9;
+    if (mid <= 0) return BLOCKED_SCORE;
   }
   return sc;
 }
@@ -126,7 +133,7 @@ function decide(line: string): object {
     const exit =
       closePx < entryPx * (1 - STOP) ||
       closePx < peakPx * (1 - TRAIL) ||
-      (sc !== null && sc < COLLAPSE_THR && step - entryStep >= 8);
+      (sc !== null && sc < COLLAPSE_THR && step - entryStep >= MIN_HOLD_STEPS);
     if (exit) {
       pending = { side: 'sell', asset, step };
       return { action: 'sell', pct: 100 };
@@ -136,10 +143,10 @@ function decide(line: string): object {
 
   // Flat. Late-window eligibility: an entry with no filled trade ranks below
   // every entry that traded, so take one small trade if nothing ever fired.
-  if (step > 275) {
+  if (step > FALLBACK_STEP) {
     if (!everTraded && asset === 'ETH') {
       pending = { side: 'buy', asset, step };
-      return { action: 'buy', pct: 20 };
+      return { action: 'buy', pct: FALLBACK_PCT };
     }
     return { action: 'hold' };
   }
